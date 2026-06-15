@@ -1,0 +1,84 @@
+Fix vertical tab dragging in zen mode jumping the tab to the top.
+
+In zen (frameless) mode the vertical tab strip's vertical origin is derived
+from the top-chrome reveal ratio:
+
+    top_offset = ScaleExtent(top_offset, zen.top_chrome_ratio);
+    ... + zen.vertical_tab_strip_top_padding   (also a function of the ratio)
+
+While a tab is being dragged within the vertical strip, mouse moves keep
+calling UpdateZenModeRevealFromCursor(). When the cursor approaches the top
+edge (e.g. dragging a tab upward) the top trigger zone reveals the top chrome,
+the ratio animates 0 -> 1, the strip's origin shifts under the cursor, and the
+TabDragController's index math breaks -- the dragged tab snaps to the top of
+the list (imputnet/helium#1483).
+
+Freeze the zen reveal state for the duration of an active tab drag session so
+the strip's coordinate system stays put. Normal hover behavior resumes on the
+next cursor update after the drag ends. The drag session is detected via the
+tab strip drag context's IsDragSessionActive(), checking both the vertical
+region view and the standard tab strip so it works in either orientation.
+
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -127,7 +127,8 @@
+ #include "chrome/browser/ui/tabs/tab_utils.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_metrics.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/toasts/toast_view.h"
++#include "chrome/browser/ui/views/tabs/dragging/tab_drag_context.h"
+ #include "chrome/browser/ui/toolbar/app_menu_model.h"
+ #include "chrome/browser/ui/toolbar/chrome_labs/chrome_labs_utils.h"
+ #include "chrome/browser/ui/toolbar/pinned_toolbar/tab_search_toolbar_button_controller.h"
+@@ -1733,12 +1734,40 @@ void BrowserView::UpdateZenModeRevealFromCursor() {
+   zen_cursor_exit_timer_.Stop();
+   UpdateZenModeReveal(reveal_top, reveal_side);
+ }
+ 
++bool BrowserView::IsTabDragSessionActive() {
++  const auto has_active_drag = [](TabDragContext* context) {
++    return context && context->IsDragSessionActive();
++  };
++  // Vertical tab reordering runs the drag session through the standard
++  // TabStrip drag context, which the vertical region also exposes via its
++  // drag handler. Check both so the reveal freeze works in either tab strip
++  // orientation.
++  if (vertical_tab_strip_region_view_ &&
++      has_active_drag(vertical_tab_strip_region_view_->GetDragContext())) {
++    return true;
++  }
++  if (tab_strip_view() && has_active_drag(tab_strip_view()->GetDragContext())) {
++    return true;
++  }
++  return false;
++}
++
+ void BrowserView::UpdateZenModeReveal(bool reveal_top, bool reveal_side) {
+   if (!zen_mode_enabled_) {
+     return;
+   }
+ 
++  // While a tab is being dragged (or pressed prior to a drag), keep the zen
++  // chrome reveal state frozen. Revealing or collapsing the top/side chrome
++  // mid-drag shifts the vertical tab strip's origin and corrupts the drag
++  // controller's index math, making the dragged tab jump to the top
++  // (imputnet/helium#1483). The next cursor update after the drag ends
++  // restores normal hover behavior.
++  if (IsTabDragSessionActive()) {
++    return;
++  }
++
+   if (!ShouldDrawVerticalTabStrip()) {
+     reveal_side = false;
+   }
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -971,4 +971,8 @@ class BrowserView : public BrowserWindow
+   void UpdateZenModeRevealFromCursor();
+   void UpdateZenModeReveal(bool reveal_top, bool reveal_side);
++  // Returns true while a tab drag session is active (from tab press until the
++  // drag ends). Used to freeze zen mode chrome reveal during a drag so the
++  // vertical tab strip's origin doesn't shift mid-drag.
++  bool IsTabDragSessionActive();
+   void RevealZenModeTopChromeImmediately();
+   bool IsZenModeEnabled() const;
